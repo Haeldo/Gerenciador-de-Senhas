@@ -66,15 +66,80 @@ export default function Login({ onGoToSetup }: Props) {
 
   const handleBiometricLogin = async () => {
     try {
-      if (window.PublicKeyCredential) {
-        // Simulate WebAuthn / Biometric prompt
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        setError('Biometria simulada. Em um app real, a chave seria recuperada do Secure Enclave.');
-      } else {
-        setError('Biometria não suportada neste dispositivo');
+      if (window.self !== window.top) {
+        setError('Por segurança, a biometria não pode ser usada dentro deste painel de chat. Abra o app em uma nova guia pelo link e faça login.');
+        return;
       }
-    } catch (err) {
-      setError('Falha na biometria');
+
+      const emailToUse = rememberedEmail || email;
+      if (!emailToUse) {
+        setError('Insira seu e-mail para usar a biometria.');
+        return;
+      }
+
+      const storedKeyHex = localStorage.getItem(`biometry_key_for_${emailToUse}`);
+      if (!storedKeyHex) {
+        setError('Biometria não ativada. Faça login com senha e ative-a nas Configurações.');
+        return;
+      }
+
+      if (!window.PublicKeyCredential) {
+        setError('Seu dispositivo não suporta biometria na web.');
+        return;
+      }
+
+      const isAvailable = await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+      if (!isAvailable) {
+        setError('Nenhuma biometria (Face ID/Touch ID) configurada ou acesso bloqueado.');
+        return;
+      }
+
+      const challenge = new Uint8Array(32);
+      window.crypto.getRandomValues(challenge);
+      
+      const cred = await navigator.credentials.get({
+        publicKey: {
+          challenge: challenge,
+          rpId: window.location.hostname,
+          timeout: 60000,
+          userVerification: "preferred"
+        }
+      });
+
+      if (cred) {
+        setLoading(true);
+        import('../lib/crypto').then(async ({ hexToBuffer }) => {
+          try {
+            const keyBuffer = hexToBuffer(storedKeyHex);
+            const cryptoKey = await window.crypto.subtle.importKey(
+              'raw',
+              keyBuffer,
+              { name: "AES-GCM" },
+              true,
+              ["encrypt", "decrypt"]
+            );
+
+            const db = await getDB();
+            const user = await db.getFromIndex('users', 'by-email', emailToUse);
+            if (!user) throw new Error("Usuário não encontrado.");
+
+            localStorage.setItem('vault_email', emailToUse);
+            setAuth(true, cryptoKey, user.id, emailToUse);
+          } catch (e: any) {
+            setError('Falha ao restaurar sessão: ' + e.message);
+            setLoading(false);
+          }
+        });
+      }
+    } catch (err: any) {
+      console.error('Erro na autenticação biométrica:', err);
+      if (err.name === 'SecurityError' || err.message?.includes('feature') || err.message?.includes('policy')) {
+        setError('Erro de permissão: a biometria foi bloqueada por estar dentro de um painel de visualização (iframe). Abra o app diretamente em uma nova aba.');
+      } else if (err.name === 'NotAllowedError') {
+        return;
+      } else {
+        setError('Falha na autenticação biométrica: ' + err.message);
+      }
     }
   };
 

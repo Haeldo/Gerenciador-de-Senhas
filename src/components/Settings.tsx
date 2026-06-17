@@ -2,7 +2,7 @@ import React, { useState, useRef } from 'react';
 import { useStore } from '../store/useStore';
 import { X, Shield, Upload, Check, AlertCircle, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { generateId, encryptData } from '../lib/crypto';
+import { generateId, encryptData, bufferToHex } from '../lib/crypto';
 import { getDB } from '../lib/db';
 import { DecryptedPassword } from '../types';
 import * as openpgp from 'openpgp';
@@ -14,7 +14,7 @@ interface Props {
 
 export default function Settings({ onClose }: Props) {
   const [activeTab, setActiveTab] = useState<'display' | 'import' | 'export'>('display');
-  const { showFavicons, setShowFavicons, passwords, cryptoKey, userId, currentVault, addPassword, updatePassword } = useStore();
+  const { showFavicons, setShowFavicons, passwords, cryptoKey, userId, email, currentVault, addPassword, updatePassword } = useStore();
   const [exportFormat, setExportFormat] = useState('pgp');
   const [exportPassword, setExportPassword] = useState('');
   const [showExportPassword, setShowExportPassword] = useState(false);
@@ -24,10 +24,98 @@ export default function Settings({ onClose }: Props) {
   const [showPgpPrompt, setShowPgpPrompt] = useState(false);
   const [pgpPassword, setPgpPassword] = useState('');
   const [pendingText, setPendingText] = useState('');
+  const [biometryEnabled, setBiometryEnabled] = useState(() => 
+    email ? localStorage.getItem(`biometry_key_for_${email}`) !== null : false
+  );
+
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+
+  React.useEffect(() => {
+    const handleBeforeInstallPrompt = (e: any) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+    };
+    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    return () => window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+  }, []);
+
+  const handleInstallClick = async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    const { outcome } = await deferredPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setDeferredPrompt(null);
+    }
+  };
 
   const showStatus = (type: 'success' | 'error', message: string) => {
     setStatus({ type, message });
     setTimeout(() => setStatus(null), 5000);
+  };
+
+  const handleToggleBiometry = async (enabled: boolean) => {
+    if (!email || !cryptoKey) return;
+
+    if (enabled) {
+      if (window.self !== window.top) {
+        showStatus('error', 'Por segurança, a biometria não pode ser ativada dentro deste painel de chat. Clique no link do app (ou "Abrir em nova aba" no canto superior direito) para abrir diretamente.');
+        return;
+      }
+      if (!window.PublicKeyCredential) {
+        showStatus('error', 'Biometria não suportada neste dispositivo/navegador.');
+        return;
+      }
+      try {
+        const isAvailable = await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+        if (!isAvailable) {
+          showStatus('error', 'Nenhuma biometria (ex: Face ID/Touch ID) configurada neste dispositivo ou bloqueada pelo navegador.');
+          return;
+        }
+
+        const challenge = new Uint8Array(32);
+        window.crypto.getRandomValues(challenge);
+        const cred = await navigator.credentials.create({
+          publicKey: {
+            challenge,
+            rp: { id: window.location.hostname, name: 'Cofre Pessoal' },
+            user: {
+              id: new TextEncoder().encode(userId || email),
+              name: email,
+              displayName: email
+            },
+            pubKeyCredParams: [
+              { type: 'public-key', alg: -7 },
+              { type: 'public-key', alg: -257 }
+            ],
+            authenticatorSelection: {
+              userVerification: 'preferred'
+            },
+            timeout: 60000
+          }
+        });
+
+        if (cred) {
+          const rawKey = await window.crypto.subtle.exportKey('raw', cryptoKey);
+          localStorage.setItem(`biometry_key_for_${email}`, bufferToHex(rawKey));
+          setBiometryEnabled(true);
+          showStatus('success', 'Biometria ativada com sucesso!');
+        }
+      } catch (err: any) {
+        console.error('Erro na biometria:', err);
+        if (err.name === 'SecurityError' || err.message?.includes('feature') || err.message?.includes('policy')) {
+          showStatus('error', 'Erro de permissão: a biometria está bloqueada dentro deste painel (iframe). Por favor, abra o app diretamente em uma nova guia.');
+        } else if (err.name === 'NotAllowedError') {
+          showStatus('error', 'Cancelado pelo usuário ou acesso biométrico bloqueado.');
+        } else {
+          showStatus('error', `Falha ao registrar biometria: ${err.message}`);
+        }
+        return;
+      }
+    } else {
+      localStorage.removeItem(`biometry_key_for_${email}`);
+      setBiometryEnabled(false);
+      showStatus('success', 'Biometria desativada com sucesso.');
+    }
   };
 
   const processImportedData = async (importedData: any[]) => {
@@ -342,6 +430,50 @@ export default function Settings({ onClose }: Props) {
                   </div>
                 </div>
               </label>
+            </div>
+
+            <h3 className="text-lg font-semibold text-zinc-100 mb-4 mt-8">Aplicativo</h3>
+            <div className="bg-[#241d35] rounded-2xl p-4 border border-white/5 space-y-4">
+              <div>
+                <div className="font-medium text-zinc-100">Instalar Aplicativo App</div>
+                <div className="text-sm text-zinc-400 mt-1">
+                  Instale o Cofre no seu dispositivo para acesso rápido, offline e suporte completo no Android/iOS.
+                </div>
+              </div>
+              {deferredPrompt ? (
+                <button
+                  onClick={handleInstallClick}
+                  className="px-4 py-2 rounded-lg font-medium text-sm transition-colors bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 border border-emerald-500/30"
+                >
+                  Instalar agora
+                </button>
+              ) : (
+                <div className="text-sm text-zinc-500 px-4 py-2 border border-white/5 rounded-lg inline-block">
+                  {window.matchMedia('(display-mode: standalone)').matches 
+                    ? 'App já está instalado.' 
+                    : 'Instalação indisponível ou já instalado.'}
+                </div>
+              )}
+            </div>
+
+            <h3 className="text-lg font-semibold text-zinc-100 mb-4 mt-8">Segurança</h3>
+            <div className="bg-[#241d35] rounded-2xl p-4 border border-white/5 space-y-4">
+              <div>
+                <div className="font-medium text-zinc-100">Desbloqueio Biométrico</div>
+                <div className="text-sm text-zinc-400 mt-1">
+                  Permite usar Face ID, Touch ID ou a senha da tela do celular para acessar o cofre rapidamente.
+                </div>
+              </div>
+              <button
+                onClick={() => handleToggleBiometry(!biometryEnabled)}
+                className={`px-4 py-2 rounded-lg font-medium text-sm transition-colors ${
+                  biometryEnabled 
+                    ? 'bg-red-500/10 text-red-400 hover:bg-red-500/20 border border-red-500/30' 
+                    : 'bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500/20 border border-indigo-500/30'
+                }`}
+              >
+                {biometryEnabled ? 'Desativar Biometria' : 'Ativar Biometria'}
+              </button>
             </div>
 
             <h3 className="text-lg font-semibold text-zinc-100 mb-4 mt-8">Conta</h3>
